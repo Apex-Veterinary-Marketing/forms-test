@@ -7,7 +7,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import {
   parseIssue, validatePost, cleanBody, buildFrontMatter, renderPost, postUrl,
-  isAllowedPublisher, readSiteUrl, readBlogBase, trimAtWord, skipReason,
+  isAllowedPublisher, readSiteUrl, readBlogBase, trimAtWord, skipReason, github,
 } from "./publish-from-issue.mjs";
 
 const yaml = createRequire(import.meta.url)("js-yaml");
@@ -211,4 +211,47 @@ test("skipReason: a closed or already-published issue is skipped; an open or fai
   assert.match(skipReason({ state: "closed", labels: [] }), /closed/);
   assert.match(skipReason({ state: "open", labels: [{ name: "published" }] }), /published/);
   assert.match(skipReason({ state: "open", labels: ["publish-duplicate"] }), /publish-duplicate/);
+});
+
+// ---- GitHub client retries (the "post pushed, but reporting on the issue failed" bug) ----
+// The build can outlast GitHub's idle keep-alive, so the first call after it can meet a
+// closed connection ("fetch failed: other side closed" / EPIPE); GitHub also sends 503s.
+const reply = (status, json = {}) => ({ ok: status >= 200 && status < 300, status, json: async () => json, text: async () => JSON.stringify(json) });
+const dropped = () => Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }) });
+const client = (responses) => {
+  const calls = [], waits = [];
+  const fetchImpl = async (url, init) => { calls.push([init.method, url]); const r = responses.shift(); if (r instanceof Error) throw r; return r; };
+  const gh = github("t", "o/r", { fetchImpl, delays: [1, 2, 3], sleep: async (ms) => waits.push(ms) });
+  return { gh, calls, waits };
+};
+
+test("github: a dropped connection is retried on a fresh request", async () => {
+  const { gh, calls, waits } = client([dropped(), reply(201, { id: 7 })]);
+  assert.deepEqual(await gh("POST", "/issues/1/comments", { body: "x" }), { id: 7 });
+  assert.equal(calls.length, 2);
+  assert.deepEqual(waits, [1]);
+});
+
+test("github: 5xx and 429 are retried", async () => {
+  const { gh, calls } = client([reply(503), reply(429), reply(200, { state: "open" })]);
+  assert.deepEqual(await gh("GET", "/issues/12"), { state: "open" });
+  assert.equal(calls.length, 3);
+});
+
+test("github: other errors are not retried; ignored statuses return null", async () => {
+  const a = client([reply(404, { message: "Not Found" })]);
+  await assert.rejects(a.gh("GET", "/issues/9"), /HTTP 404/);
+  assert.equal(a.calls.length, 1);
+  const b = client([reply(422)]);
+  assert.equal(await b.gh("POST", "/labels", { name: "published" }, [422]), null);
+  assert.equal(b.calls.length, 1);
+});
+
+test("github: gives up after the last retry", async () => {
+  const a = client([dropped(), dropped(), dropped(), dropped()]);
+  await assert.rejects(a.gh("POST", "/issues/1/labels", { labels: ["published"] }), /fetch failed/);
+  assert.equal(a.calls.length, 4);
+  const b = client([reply(503), reply(503), reply(503), reply(503)]);
+  await assert.rejects(b.gh("GET", "/issues/1"), /HTTP 503/);
+  assert.equal(b.calls.length, 4);
 });

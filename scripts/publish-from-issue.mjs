@@ -42,6 +42,7 @@ const IMAGE_WIDTH = 2000;
 const JPEG_QUALITY = 82;
 const LOG_LINES = 40;
 const PUSH_RETRIES = 3;
+const API_RETRY_DELAYS_MS = [2000, 5000, 15000];
 const LABELS = {
   published: { color: "0e8a16", description: "Blog post published by publish-from-issue" },
   "publish-failed": { color: "d93f0b", description: "Blog post failed to publish; edit the issue to retry" },
@@ -382,21 +383,39 @@ function commitAndPush(files, message) {
   }
 }
 
-function github(token, repo) {
+/** A GitHub REST client for one repo: (method, route, body?, ignore?) → parsed JSON | null.
+ *  Retries a network error ("fetch failed": the build can outlast GitHub's idle keep-alive, so
+ *  the next call meets a closed connection), a 5xx and a 429, up to API_RETRY_DELAYS_MS.length
+ *  more times. Any other non-OK status not in `ignore` throws at once. Exported for the tests. */
+export function github(token, repo, { fetchImpl = fetch, delays = API_RETRY_DELAYS_MS, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
   const api = process.env.GITHUB_API_URL || "https://api.github.com";
   return async (method, route, body, ignore = []) => {
-    const res = await fetch(`${api}/repos/${repo}${route}`, {
-      method,
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: "application/vnd.github+json",
-        "x-github-api-version": "2022-11-28",
-        ...(body ? { "content-type": "application/json" } : {}),
-      },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    if (!res.ok && !ignore.includes(res.status)) throw new Error(`GitHub API ${method} ${route}: HTTP ${res.status} ${await res.text()}`);
-    return res.ok ? res.json().catch(() => null) : null;
+    for (let attempt = 0; ; attempt++) {
+      let res, why;
+      try {
+        res = await fetchImpl(`${api}/repos/${repo}${route}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${token}`,
+            accept: "application/vnd.github+json",
+            "x-github-api-version": "2022-11-28",
+            ...(body ? { "content-type": "application/json" } : {}),
+          },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        if (res.status >= 500 || res.status === 429) why = `HTTP ${res.status} ${(await res.text().catch(() => "")).slice(0, 200)}`;
+      } catch (e) {
+        why = `${e.message}${e.cause ? ` (${e.cause.code || e.cause.message})` : ""}`;
+        if (attempt >= delays.length) throw e;
+      }
+      if (why && attempt < delays.length) {
+        console.log(`! GitHub API ${method} ${route}: ${why}; retrying in ${delays[attempt] / 1000}s`);
+        await sleep(delays[attempt]);
+        continue;
+      }
+      if (!res.ok && !ignore.includes(res.status)) throw new Error(`GitHub API ${method} ${route}: HTTP ${res.status} ${why ? why.replace(/^HTTP \d+ /, "") : await res.text()}`);
+      return res.ok ? res.json().catch(() => null) : null;
+    }
   };
 }
 
